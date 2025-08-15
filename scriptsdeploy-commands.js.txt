@@ -1,0 +1,49 @@
+import 'dotenv/config';
+import { REST, Routes, SlashCommandBuilder } from 'discord.js';
+
+const commands = [
+  new SlashCommandBuilder()
+    .setName('panel')
+    .setDescription('Post a highlighted full information panel for this server')
+    .addBooleanOption(opt =>
+      opt.setName('ephemeral')
+        .setDescription('Only you can see it (true) or everyone can (false)')
+        .setRequired(false)
+    )
+    .toJSON()
+];
+
+const token = process.env.DISCORD_TOKEN;
+const appId = process.env.APPLICATION_ID;
+const guildId = process.env.GUILD_ID;
+const globalCommands = String(process.env.GLOBAL_COMMANDS || 'false').toLowerCase() === 'true';
+
+if (!token || !appId) {
+  console.error('Missing DISCORD_TOKEN or APPLICATION_ID in .env');
+  process.exit(1);
+}
+
+const rest = new REST({ version: '10' }).setToken(token);
+
+async function main() {
+  try {
+    if (globalCommands) {
+      console.log('Registering GLOBAL application commands…');
+      await rest.put(Routes.applicationCommands(appId), { body: commands });
+      console.log('✓ Global commands deployed. (May take up to 1 hour to appear)');
+    } else {
+      if (!guildId) {
+        console.error('GUILD_ID is required for guild-scoped (instant) commands.');
+        process.exit(1);
+      }
+      console.log(`Registering GUILD commands to ${guildId}…`);
+      await rest.put(Routes.applicationGuildCommands(appId, guildId), { body: commands });
+      console.log('✓ Guild commands deployed (instant).');
+    }
+  } catch (err) {
+    console.error('Failed to deploy commands:', err);
+    process.exit(1);
+  }
+}
+
+main();

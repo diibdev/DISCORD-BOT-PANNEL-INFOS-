@@ -1,0 +1,171 @@
+import 'dotenv/config';
+import os from 'node:os';
+import {
+  ActionRowBuilder,
+  ButtonBuilder,
+  ButtonStyle,
+  ChannelType,
+  Client,
+  EmbedBuilder,
+  GatewayIntentBits,
+  Partials,
+  PermissionsBitField,
+  time,
+  TimestampStyles,
+  Events,
+} from 'discord.js';
+
+const client = new Client({
+  intents: [
+    GatewayIntentBits.Guilds,
+    GatewayIntentBits.GuildMembers,
+    GatewayIntentBits.GuildPresences,
+    GatewayIntentBits.GuildEmojisAndStickers,
+  ],
+  partials: [Partials.GuildMember]
+});
+
+const TOKEN = process.env.DISCORD_TOKEN;
+if (!TOKEN) {
+  console.error('Missing DISCORD_TOKEN in .env');
+  process.exit(1);
+}
+
+client.once(Events.ClientReady, (c) => {
+  console.log(`✅ Logged in as ${c.user.tag}`);
+});
+
+client.on(Events.InteractionCreate, async (interaction) => {
+  try {
+    if (interaction.isChatInputCommand() && interaction.commandName === 'panel') {
+      const ephemeral = interaction.options.getBoolean('ephemeral') ?? false;
+      await interaction.deferReply({ ephemeral });
+
+      const message = await interaction.followUp({
+        embeds: [await buildInfoEmbed(interaction.guild, client)],
+        components: [buildControlsRow()],
+        ephemeral,
+      });
+
+      // Create a component collector bound to the invoker for 5 minutes
+      const filter = (i) => i.user.id === interaction.user.id && i.message.id === message.id;
+      const collector = message.createMessageComponentCollector({ filter, time: 5 * 60_000 });
+
+      collector.on('collect', async (i) => {
+        if (i.customId === 'panel_refresh') {
+          await i.update({ embeds: [await buildInfoEmbed(interaction.guild, client)] });
+        } else if (i.customId === 'panel_delete') {
+          // Allow only users with Manage Guild OR the original invoker to delete
+          const member = await interaction.guild.members.fetch(i.user.id);
+          const canDelete = member.permissions.has(PermissionsBitField.Flags.ManageGuild) || i.user.id === interaction.user.id;
+          if (!canDelete) return i.reply({ content: 'You need **Manage Server** to delete this panel.', ephemeral: true });
+          await i.message.delete().catch(() => {});
+        }
+      });
+
+      collector.on('end', async () => {
+        try { await message.edit({ components: [buildControlsRow(true)] }); } catch {}
+      });
+    }
+
+    if (interaction.isButton()) {
+      // (Handled in collector above)
+    }
+  } catch (err) {
+    console.error('Interaction error:', err);
+    if (interaction.isRepliable()) {
+      const content = '⚠️ Something went wrong while building the panel.';
+      try { interaction.reply({ content, ephemeral: true }); } catch {}
+    }
+  }
+});
+
+/** Build the primary info embed */
+async function buildInfoEmbed(guild, client) {
+  await guild.fetch();
+  const owner = await guild.fetchOwner().catch(() => null);
+
+  const now = new Date();
+  const created = guild.createdAt;
+
+  const channels = guild.channels.cache;
+  const counts = {
+    text: channels.filter(c => c.type === ChannelType.GuildText).size,
+    voice: channels.filter(c => c.type === ChannelType.GuildVoice).size,
+    stage: channels.filter(c => c.type === ChannelType.GuildStageVoice).size,
+    forum: channels.filter(c => c.type === ChannelType.GuildForum).size,
+    category: channels.filter(c => c.type === ChannelType.GuildCategory).size,
+    threads: channels.filter(c => c.isThread()).size,
+  };
+
+  const rolesCount = guild.roles.cache.size;
+  const emojisCount = guild.emojis.cache.size;
+  const stickersCount = guild.stickers.cache.size;
+
+  const members = await guild.members.fetch({ withPresences: true }).catch(() => guild.members.cache);
+  const total = guild.memberCount ?? members.size;
+  const bots = members.filter(m => m.user.bot).size;
+  const humans = total - bots;
+  const online = members.filter(m => m.presence && m.presence.status !== 'offline').size;
+
+  const boosts = {
+    tier: guild.premiumTier, // 0..3
+    count: guild.premiumSubscriptionCount ?? 0,
+  };
+
+  const wsPing = Math.round(client.ws.ping);
+  const uptimeMs = Date.now() - (client.readyAt?.getTime() || Date.now());
+
+  const mem = process.memoryUsage();
+  const fmtBytes = (n) => `${(n / 1024 / 1024).toFixed(1)} MB`;
+
+  // Highlighted, colorful embed
+  const embed = new EmbedBuilder()
+    .setColor(0x8a2be2) // vibrant purple highlight
+    .setAuthor({ name: guild.name, iconURL: guild.iconURL({ size: 256 }) ?? undefined })
+    .setThumbnail(guild.iconURL({ size: 256 }))
+    .setTitle('📊 Server Information Panel')
+    .setDescription('A live snapshot of your server. Use **Refresh** for the latest stats.')
+    .addFields(
+      { name: '🏷️ Server', value: `**Name:** ${guild.name}\n**ID:** ${guild.id}\n**Owner:** ${owner ? owner.user.tag : 'Unknown'}\n**Created:** ${time(created, TimestampStyles.LongDateTime)} (${time(created, TimestampStyles.RelativeTime)})`, inline: false },
+      { name: '👥 Members', value: `**Total:** ${total.toLocaleString()}\n**Humans:** ${humans.toLocaleString()}\n**Bots:** ${bots.toLocaleString()}\n**Online:** ${online.toLocaleString()}`, inline: true },
+      { name: '🧩 Structure', value: `**Roles:** ${rolesCount}\n**Emojis:** ${emojisCount}\n**Stickers:** ${stickersCount}`, inline: true },
+      { name: '📚 Channels', value: `#️⃣ **Text:** ${counts.text}\n🔊 **Voice:** ${counts.voice}\n🗂️ **Categories:** ${counts.category}\n🎤 **Stage:** ${counts.stage}\n🧵 **Threads:** ${counts.threads}\n🗃️ **Forum:** ${counts.forum}`, inline: true },
+      { name: '🚀 Boosts', value: `**Level:** ${boosts.tier} \n**Boosters:** ${boosts.count}`, inline: true },
+      { name: '🤖 Bot', value: `**Ping:** ${wsPing} ms\n**Uptime:** ${fmtUptime(uptimeMs)}\n**Memory:** RSS ${fmtBytes(mem.rss)} | Heap ${fmtBytes(mem.heapUsed)}\n**Host:** ${os.platform()} ${os.arch()}`, inline: false },
+    )
+    .setFooter({ text: `Requested • ${now.toLocaleString()}` });
+
+  return embed;
+}
+
+function buildControlsRow(disabled = false) {
+  return new ActionRowBuilder().addComponents(
+    new ButtonBuilder()
+      .setCustomId('panel_refresh')
+      .setLabel('Refresh')
+      .setStyle(ButtonStyle.Primary)
+      .setDisabled(disabled),
+    new ButtonBuilder()
+      .setCustomId('panel_delete')
+      .setLabel('Delete')
+      .setStyle(ButtonStyle.Danger)
+      .setDisabled(disabled)
+  );
+}
+
+function fmtUptime(ms) {
+  const s = Math.floor(ms / 1000);
+  const d = Math.floor(s / 86400);
+  const h = Math.floor((s % 86400) / 3600);
+  const m = Math.floor((s % 3600) / 60);
+  const sec = s % 60;
+  const parts = [];
+  if (d) parts.push(`${d}d`);
+  if (h) parts.push(`${h}h`);
+  if (m) parts.push(`${m}m`);
+  parts.push(`${sec}s`);
+  return parts.join(' ');
+}
+
+client.login(TOKEN);
